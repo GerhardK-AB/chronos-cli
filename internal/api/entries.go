@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -29,9 +31,17 @@ type NewEntry struct {
 	WorkLocation    string `json:"workLocation,omitempty"`
 }
 
+var WorkLocations = []string{"AB Office", "Client Office", "Home Office"}
+
 func (in EntryInput) Normalize() (NewEntry, error) {
 	if in.ProjectID == "" {
 		return NewEntry{}, errors.New("projectId is required")
+	}
+	if !slices.Contains(WorkLocations, in.WorkLocation) {
+		return NewEntry{}, fmt.Errorf("workLocation %q must be one of %q", in.WorkLocation, WorkLocations)
+	}
+	if strings.TrimSpace(in.Notes) == "" {
+		return NewEntry{}, errors.New("notes are required")
 	}
 	if _, err := time.Parse(time.DateOnly, in.Date); err != nil {
 		return NewEntry{}, fmt.Errorf("date %q is not YYYY-MM-DD", in.Date)

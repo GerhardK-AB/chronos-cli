@@ -136,18 +136,33 @@ func TestEntriesStopsOnRepeatedCursor(t *testing.T) {
 
 func TestNormalize(t *testing.T) {
 	h := func(v float64) *float64 { return &v }
+	ok := func(in EntryInput) EntryInput {
+		in.ProjectID = "p"
+		if in.Date == "" {
+			in.Date = "2026-11-30"
+		}
+		if in.Notes == "" {
+			in.Notes = "n"
+		}
+		if in.WorkLocation == "" {
+			in.WorkLocation = "Home Office"
+		}
+		return in
+	}
 	cases := []struct {
 		in      EntryInput
 		secs    int
 		wantErr bool
 	}{
-		{EntryInput{ProjectID: "p", Date: "2026-11-30", Hours: h(0.25)}, 900, false},
-		{EntryInput{ProjectID: "p", Date: "2026-11-30", Hours: h(0.17)}, 612, false},
-		{EntryInput{ProjectID: "p", Date: "2026-11-30", DurationSeconds: 60}, 60, false},
-		{EntryInput{ProjectID: "p", Date: "2026-11-30", Hours: h(1), DurationSeconds: 60}, 0, true},
-		{EntryInput{ProjectID: "p", Date: "30/11/2026", Hours: h(1)}, 0, true},
-		{EntryInput{Date: "2026-11-30", Hours: h(1)}, 0, true},
-		{EntryInput{ProjectID: "p", Date: "2026-11-30", Hours: h(0)}, 0, true},
+		{ok(EntryInput{Hours: h(0.25)}), 900, false},
+		{ok(EntryInput{Hours: h(0.17)}), 612, false},
+		{ok(EntryInput{DurationSeconds: 60}), 60, false},
+		{ok(EntryInput{Hours: h(1), DurationSeconds: 60}), 0, true},
+		{ok(EntryInput{Date: "30/11/2026", Hours: h(1)}), 0, true},
+		{EntryInput{Date: "2026-11-30", Hours: h(1), Notes: "n", WorkLocation: "AB Office"}, 0, true},
+		{ok(EntryInput{Hours: h(0)}), 0, true},
+		{ok(EntryInput{Hours: h(1), WorkLocation: "Office"}), 0, true},
+		{ok(EntryInput{Hours: h(1), Notes: "  "}), 0, true},
 	}
 	for i, tc := range cases {
 		got, err := tc.in.Normalize()

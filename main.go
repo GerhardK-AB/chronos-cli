@@ -42,6 +42,7 @@ Usage: chronos [--env live|uat] <command> [flags]
                                 list entries (default: this week)
   add [--dry-run]               create entries from JSON on stdin (object or array):
                                 {"projectId","taskId","date","hours"|"durationSeconds","notes","workLocation"}
+                                workLocation: "AB Office" | "Client Office" | "Home Office"
   update <id>                   PATCH an entry with JSON on stdin
   rm <id>                       delete an entry
   week [D]                      show the week that holds date D (default: today)
@@ -132,7 +133,7 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 	case "update":
 		return a.update(ctx, args)
 	case "rm":
-		if len(args) != 1 {
+		if len(args) != 1 || args[0] == "" {
 			return usageError("rm needs one entry id")
 		}
 		return a.send(ctx, "DELETE", "/entries/"+url.PathEscape(args[0]), nil)

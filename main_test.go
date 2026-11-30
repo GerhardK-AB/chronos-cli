@@ -44,7 +44,7 @@ func TestReadInputsRejectsUnknownFields(t *testing.T) {
 
 func TestAddDryRunNeedsNoSession(t *testing.T) {
 	var out, errOut bytes.Buffer
-	in := strings.NewReader(`[{"projectId":"p","taskId":"t","date":"2026-11-30","hours":1.5,"notes":"n","workLocation":"office"}]`)
+	in := strings.NewReader(`[{"projectId":"p","taskId":"t","date":"2026-11-30","hours":1.5,"notes":"n","workLocation":"Home Office"}]`)
 	code := run(context.Background(), []string{"add", "--dry-run"}, in, &out, &errOut)
 	if code != 0 || !strings.Contains(out.String(), `"durationSeconds": 5400`) {
 		t.Fatalf("code %d out %s err %s", code, out.String(), errOut.String())
