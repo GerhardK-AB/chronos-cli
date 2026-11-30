@@ -1,0 +1,444 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"chronos-cli/internal/api"
+	"chronos-cli/internal/browser"
+	"chronos-cli/internal/session"
+)
+
+var version = "dev"
+
+var envs = map[string]string{
+	"live": "https://chronos.agilebridge.co.za",
+	"uat":  "https://chronos.uat.agilebridge.co.za",
+}
+
+const usage = `chronos — command-line client for Chronos timesheets
+
+Usage: chronos [--env live|uat] <command> [flags]
+
+  login [--timeout 5m]          sign in with Microsoft in a browser window
+  logout                        forget the saved session
+  status                        show the signed-in user (GET /auth/me)
+  projects | tasks              list projects or tasks you can book to
+  entries [--from D --to D | --week D]
+                                list entries (default: this week)
+  add [--dry-run]               create entries from JSON on stdin (object or array):
+                                {"projectId","taskId","date","hours"|"durationSeconds","notes","workLocation"}
+  update <id>                   PATCH an entry with JSON on stdin
+  rm <id>                       delete an entry
+  week [D]                      show the week that holds date D (default: today)
+  submit [D]                    submit the week that holds date D
+  ghosts [--from D --to D | --week D]
+                                list calendar meeting suggestions
+  api <METHOD> <path> [--data JSON|-]
+                                send any request below /api/v1
+
+Output is JSON on stdout. Exit codes: 0 ok, 1 error, 2 usage, 3 sign-in needed.
+CHRONOS_ENV sets the default environment (live).
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	global := flag.NewFlagSet("chronos", flag.ContinueOnError)
+	global.SetOutput(stderr)
+	global.Usage = func() { fmt.Fprint(stderr, usage) }
+	env := global.String("env", envOr("CHRONOS_ENV", "live"), "")
+	showVersion := global.Bool("version", false, "")
+	if err := global.Parse(args); err != nil {
+		return 2
+	}
+	if *showVersion {
+		fmt.Fprintln(stdout, version)
+		return 0
+	}
+	base, ok := envs[*env]
+	if !ok {
+		fmt.Fprintf(stderr, "unknown --env %q (live or uat)\n", *env)
+		return 2
+	}
+	rest := global.Args()
+	if len(rest) == 0 || rest[0] == "help" || rest[0] == "-h" {
+		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	a := &app{env: *env, base: base, store: session.Keychain{}, stdin: stdin, stdout: stdout}
+	err := a.dispatch(ctx, rest[0], rest[1:])
+	var ue usageError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &ue):
+		fmt.Fprintln(stderr, err)
+		return 2
+	case errors.Is(err, api.ErrAuth):
+		writeErr(stderr, err)
+		return 3
+	default:
+		writeErr(stderr, err)
+		return 1
+	}
+}
+
+type usageError string
+
+func (u usageError) Error() string { return string(u) + "\n\nRun `chronos help` for usage." }
+
+type app struct {
+	env, base string
+	store     session.Store
+	stdin     io.Reader
+	stdout    io.Writer
+}
+
+func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
+	switch cmd {
+	case "login":
+		return a.login(ctx, args)
+	case "logout":
+		return a.store.Delete(a.env)
+	case "status":
+		return a.get(ctx, "/auth/me")
+	case "projects":
+		return a.get(ctx, "/projects")
+	case "tasks":
+		return a.get(ctx, "/tasks")
+	case "entries":
+		return a.entries(ctx, args)
+	case "add":
+		return a.add(ctx, args)
+	case "update":
+		return a.update(ctx, args)
+	case "rm":
+		if len(args) != 1 {
+			return usageError("rm needs one entry id")
+		}
+		return a.send(ctx, "DELETE", "/entries/"+url.PathEscape(args[0]), nil)
+	case "week":
+		d, err := dayArg(args)
+		if err != nil {
+			return err
+		}
+		return a.get(ctx, "/weeks/"+monday(d))
+	case "submit":
+		d, err := dayArg(args)
+		if err != nil {
+			return err
+		}
+		return a.send(ctx, "POST", "/weeks/"+monday(d)+"/submit", nil)
+	case "ghosts":
+		from, to, err := rangeFlags("ghosts", args)
+		if err != nil {
+			return err
+		}
+		return a.get(ctx, "/calendar/ghosts?"+url.Values{"from": {from}, "to": {to}}.Encode())
+	case "api":
+		return a.raw(ctx, args)
+	}
+	return usageError("unknown command " + cmd)
+}
+
+func (a *app) profileDir() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "chronos-cli", "profile-"+a.env)
+}
+
+func (a *app) login(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	timeout := fs.Duration("timeout", 5*time.Minute, "")
+	if err := fs.Parse(args); err != nil {
+		return usageError(err.Error())
+	}
+	cookies, err := a.browserLogin(ctx, false, *timeout)
+	if err != nil {
+		return err
+	}
+	c := &api.Client{Base: a.base, Cookies: cookies}
+	return a.print(c.Do(ctx, "GET", "/auth/me", nil))
+}
+
+func (a *app) browserLogin(ctx context.Context, headless bool, timeout time.Duration) ([]*http.Cookie, error) {
+	if err := os.MkdirAll(a.profileDir(), 0o700); err != nil {
+		return nil, err
+	}
+	cookies, err := browser.Login(ctx, browser.Options{
+		Base: a.base, ProfileDir: a.profileDir(), Headless: headless, Timeout: timeout,
+		Valid: func(ctx context.Context, cs []session.Cookie) bool {
+			c := &api.Client{Base: a.base, Cookies: session.Session{Cookies: cs}.HTTPCookies()}
+			_, err := c.Do(ctx, "GET", "/auth/me", nil)
+			return err == nil
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	s := session.Session{Cookies: cookies, Saved: time.Now().UTC()}
+	if err := a.store.Save(a.env, s); err != nil {
+		return nil, fmt.Errorf("save session to keychain: %w", err)
+	}
+	return s.HTTPCookies(), nil
+}
+
+func (a *app) client() *api.Client {
+	s, err := a.store.Load(a.env)
+	c := &api.Client{Base: a.base, Cookies: s.HTTPCookies()}
+	if err == nil {
+		c.Refresh = func(ctx context.Context) ([]*http.Cookie, error) {
+			return a.browserLogin(ctx, true, 45*time.Second)
+		}
+	}
+	return c
+}
+
+func (a *app) get(ctx context.Context, path string) error {
+	return a.print(a.client().Do(ctx, "GET", path, nil))
+}
+
+func (a *app) send(ctx context.Context, method, path string, body any) error {
+	return a.print(a.client().Do(ctx, method, path, body))
+}
+
+func (a *app) entries(ctx context.Context, args []string) error {
+	from, to, err := rangeFlags("entries", args)
+	if err != nil {
+		return err
+	}
+	items, err := a.client().Entries(ctx, from, to)
+	if err != nil {
+		return err
+	}
+	if items == nil {
+		items = []json.RawMessage{}
+	}
+	return a.printValue(items)
+}
+
+type addResult struct {
+	Index int             `json:"index"`
+	OK    bool            `json:"ok"`
+	Entry json.RawMessage `json:"entry,omitempty"`
+	Sent  *api.NewEntry   `json:"sent,omitempty"`
+	Error string          `json:"error,omitempty"`
+}
+
+func (a *app) add(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	dry := fs.Bool("dry-run", false, "")
+	if err := fs.Parse(args); err != nil {
+		return usageError(err.Error())
+	}
+	inputs, err := readInputs(a.stdin)
+	if err != nil {
+		return err
+	}
+	entries := make([]api.NewEntry, len(inputs))
+	for i, in := range inputs {
+		if entries[i], err = in.Normalize(); err != nil {
+			return fmt.Errorf("entry %d: %w", i, err)
+		}
+	}
+	results := make([]addResult, 0, len(entries))
+	if *dry {
+		for i := range entries {
+			results = append(results, addResult{Index: i, OK: true, Sent: &entries[i]})
+		}
+		return a.printValue(results)
+	}
+	c := a.client()
+	var failed error
+	for i := range entries {
+		data, err := c.Do(ctx, "POST", "/entries", entries[i])
+		if err != nil {
+			results = append(results, addResult{Index: i, Sent: &entries[i], Error: err.Error()})
+			failed = fmt.Errorf("entry %d failed, %d not sent: %w", i, len(entries)-i-1, err)
+			break
+		}
+		results = append(results, addResult{Index: i, OK: true, Entry: data})
+	}
+	if err := a.printValue(results); err != nil {
+		return err
+	}
+	return failed
+}
+
+func (a *app) update(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return usageError("update needs one entry id")
+	}
+	var patch map[string]any
+	if err := json.NewDecoder(a.stdin).Decode(&patch); err != nil {
+		return fmt.Errorf("read JSON from stdin: %w", err)
+	}
+	if h, ok := patch["hours"].(float64); ok {
+		delete(patch, "hours")
+		patch["durationSeconds"] = int(h*3600 + 0.5)
+	}
+	return a.send(ctx, "PATCH", "/entries/"+url.PathEscape(args[0]), patch)
+}
+
+func (a *app) raw(ctx context.Context, args []string) error {
+	if len(args) < 2 {
+		return usageError("api needs a method and a path")
+	}
+	method, path := strings.ToUpper(args[0]), args[1]
+	fs := flag.NewFlagSet("api", flag.ContinueOnError)
+	data := fs.String("data", "", "")
+	if err := fs.Parse(args[2:]); err != nil {
+		return usageError(err.Error())
+	}
+	var body any
+	if *data != "" {
+		src := []byte(*data)
+		if *data == "-" {
+			var err error
+			if src, err = io.ReadAll(a.stdin); err != nil {
+				return err
+			}
+		}
+		var v any
+		if err := json.Unmarshal(src, &v); err != nil {
+			return fmt.Errorf("--data is not JSON: %w", err)
+		}
+		body = v
+	}
+	return a.send(ctx, method, path, body)
+}
+
+func readInputs(r io.Reader) ([]api.EntryInput, error) {
+	src, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	src = bytes.TrimSpace(src)
+	if len(src) == 0 {
+		return nil, usageError("add reads JSON entries from stdin")
+	}
+	dec := func(v any) error {
+		d := json.NewDecoder(bytes.NewReader(src))
+		d.DisallowUnknownFields()
+		return d.Decode(v)
+	}
+	var list []api.EntryInput
+	if src[0] == '[' {
+		err = dec(&list)
+	} else {
+		var one api.EntryInput
+		err = dec(&one)
+		list = []api.EntryInput{one}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read JSON from stdin: %w", err)
+	}
+	return list, nil
+}
+
+func rangeFlags(name string, args []string) (string, string, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	from := fs.String("from", "", "")
+	to := fs.String("to", "", "")
+	week := fs.String("week", "", "")
+	if err := fs.Parse(args); err != nil {
+		return "", "", usageError(err.Error())
+	}
+	if (*from == "") != (*to == "") {
+		return "", "", usageError("give --from and --to together")
+	}
+	if *from != "" {
+		for _, d := range []string{*from, *to} {
+			if _, err := time.Parse(time.DateOnly, d); err != nil {
+				return "", "", usageError(fmt.Sprintf("%q is not YYYY-MM-DD", d))
+			}
+		}
+		return *from, *to, nil
+	}
+	d := time.Now()
+	if *week != "" {
+		var err error
+		if d, err = time.Parse(time.DateOnly, *week); err != nil {
+			return "", "", usageError(fmt.Sprintf("%q is not YYYY-MM-DD", *week))
+		}
+	}
+	start, _ := time.Parse(time.DateOnly, monday(d))
+	return start.Format(time.DateOnly), start.AddDate(0, 0, 6).Format(time.DateOnly), nil
+}
+
+func dayArg(args []string) (time.Time, error) {
+	switch len(args) {
+	case 0:
+		return time.Now(), nil
+	case 1:
+		d, err := time.Parse(time.DateOnly, args[0])
+		if err != nil {
+			return time.Time{}, usageError(fmt.Sprintf("%q is not YYYY-MM-DD", args[0]))
+		}
+		return d, nil
+	}
+	return time.Time{}, usageError("give at most one date")
+}
+
+func monday(d time.Time) string {
+	offset := (int(d.Weekday()) + 6) % 7
+	return d.AddDate(0, 0, -offset).Format(time.DateOnly)
+}
+
+func (a *app) print(data []byte, err error) error {
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return a.printValue(map[string]bool{"ok": true})
+	}
+	var buf bytes.Buffer
+	if json.Indent(&buf, data, "", "  ") != nil {
+		_, err = a.stdout.Write(append(data, '\n'))
+		return err
+	}
+	buf.WriteByte('\n')
+	_, err = buf.WriteTo(a.stdout)
+	return err
+}
+
+func (a *app) printValue(v any) error {
+	enc := json.NewEncoder(a.stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func writeErr(w io.Writer, err error) {
+	out := map[string]any{"error": err.Error()}
+	var ae *api.Error
+	if errors.As(err, &ae) {
+		out["status"] = ae.Status
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
