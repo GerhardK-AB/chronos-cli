@@ -8,12 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,20 +54,22 @@ Usage: chronos [--env live|uat] <command> [flags]
   projects | tasks              list projects or tasks you can book to
   entries [--from D --to D | --week D]
                                 list entries (default: this week)
-  add [--dry-run] [--allow-duplicates]
+  add [--dry-run] [--allow-duplicates] [--allow-future] [--allow-long-day]
                                 create entries from JSON on stdin (object or array);
                                 skips an entry that already exists with the same date,
-                                project, task, duration and notes:
+                                project, task, duration and notes; refuses dates after
+                                today and days over 16 hours unless allowed:
                                 {"projectId","taskId","date","hours"|"durationSeconds","notes","workLocation"}
                                 workLocation: "AB Office" | "Client Office" | "Home Office"
   update <id>                   PATCH an entry with JSON on stdin
   rm <id>                       delete an entry
   week [D]                      show the week that holds date D (default: today)
-  submit [D]                    submit the week that holds date D
+  submit --confirm [D]          submit the week that holds date D for approval
   ghosts [--from D --to D | --week D]
                                 list calendar meeting suggestions
-  api <METHOD> <path> [--data JSON|-]
-                                send any request below /api/v1
+  api <METHOD> <path> [--data JSON|-] [--write]
+                                send any request below /api/v1 (all methods
+                                except GET and HEAD need --write)
 
 Output is JSON on stdout. Exit codes: 0 ok, 1 error, 2 usage, 3 sign-in needed.
 CHRONOS_ENV sets the default environment (live).
@@ -127,6 +131,16 @@ type app struct {
 	store     session.Store
 	stdin     io.Reader
 	stdout    io.Writer
+	now       func() time.Time
+}
+
+const maxDaySeconds = 16 * 3600
+
+func (a *app) today() string {
+	if a.now != nil {
+		return a.now().Format(time.DateOnly)
+	}
+	return time.Now().Format(time.DateOnly)
 }
 
 func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
@@ -159,11 +173,7 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 		}
 		return a.get(ctx, "/weeks/"+monday(d))
 	case "submit":
-		d, err := dayArg(args)
-		if err != nil {
-			return err
-		}
-		return a.send(ctx, "POST", "/weeks/"+monday(d)+"/submit", nil)
+		return a.submit(ctx, args)
 	case "ghosts":
 		from, to, err := rangeFlags("ghosts", args)
 		if err != nil {
@@ -298,10 +308,28 @@ type addResult struct {
 	Error   string          `json:"error,omitempty"`
 }
 
+func (a *app) submit(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
+	confirm := fs.Bool("confirm", false, "")
+	if err := fs.Parse(args); err != nil {
+		return usageError(err.Error())
+	}
+	d, err := dayArg(fs.Args())
+	if err != nil {
+		return err
+	}
+	if !*confirm {
+		return usageError("submit sends the week of " + monday(d) + " for approval, and only an approver can send it back; add --confirm when the person has approved this")
+	}
+	return a.send(ctx, "POST", "/weeks/"+monday(d)+"/submit", nil)
+}
+
 func (a *app) add(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	dry := fs.Bool("dry-run", false, "")
 	allowDup := fs.Bool("allow-duplicates", false, "")
+	allowFuture := fs.Bool("allow-future", false, "")
+	allowLong := fs.Bool("allow-long-day", false, "")
 	if err := fs.Parse(args); err != nil {
 		return usageError(err.Error())
 	}
@@ -318,27 +346,51 @@ func (a *app) add(ctx context.Context, args []string) error {
 			return fmt.Errorf("entry %d: %w", i, err)
 		}
 	}
+	if !*allowFuture {
+		today := a.today()
+		for i, e := range entries {
+			if e.Date > today {
+				return usageError(fmt.Sprintf("entry %d is dated %s, after today (%s); add --allow-future to book ahead", i, e.Date, today))
+			}
+		}
+	}
 	results := make([]addResult, 0, len(entries))
 	if *dry {
+		if !*allowLong {
+			if err := checkDayTotals(entries, nil, nil); err != nil {
+				return err
+			}
+		}
 		for i := range entries {
 			results = append(results, addResult{Index: i, OK: true, Sent: &entries[i]})
 		}
 		return a.printValue(results)
 	}
 	c := a.client()
-	existing := map[string]int{}
+	from, to := dateRange(entries)
+	items, err := c.Entries(ctx, from, to)
+	if err != nil {
+		return fmt.Errorf("read existing entries: %w", err)
+	}
+	existing, booked := entryKeys(items)
+	skip := make([]bool, len(entries))
 	if !*allowDup {
-		from, to := dateRange(entries)
-		items, err := c.Entries(ctx, from, to)
-		if err != nil {
-			return fmt.Errorf("read existing entries: %w", err)
+		left := maps.Clone(existing)
+		for i := range entries {
+			if k := entryKey(entries[i]); left[k] > 0 {
+				left[k]--
+				skip[i] = true
+			}
 		}
-		existing = entryKeys(items)
+	}
+	if !*allowLong {
+		if err := checkDayTotals(entries, skip, booked); err != nil {
+			return err
+		}
 	}
 	var failed error
 	for i := range entries {
-		if k := entryKey(entries[i]); existing[k] > 0 {
-			existing[k]--
+		if skip[i] {
 			results = append(results, addResult{Index: i, OK: true, Skipped: "already in Chronos", Sent: &entries[i]})
 			continue
 		}
@@ -360,8 +412,8 @@ func entryKey(e api.NewEntry) string {
 	return strings.Join([]string{e.Date, e.ProjectID, e.TaskID, fmt.Sprint(e.DurationSeconds), strings.TrimSpace(e.Notes)}, "\x00")
 }
 
-func entryKeys(items []json.RawMessage) map[string]int {
-	keys := map[string]int{}
+func entryKeys(items []json.RawMessage) (keys map[string]int, booked map[string]int) {
+	keys, booked = map[string]int{}, map[string]int{}
 	for _, raw := range items {
 		var e struct {
 			api.NewEntry
@@ -371,8 +423,27 @@ func entryKeys(items []json.RawMessage) map[string]int {
 			continue
 		}
 		keys[entryKey(e.NewEntry)]++
+		booked[e.Date] += e.DurationSeconds
 	}
-	return keys
+	return keys, booked
+}
+
+func checkDayTotals(entries []api.NewEntry, skip []bool, booked map[string]int) error {
+	total := maps.Clone(booked)
+	if total == nil {
+		total = map[string]int{}
+	}
+	for i, e := range entries {
+		if skip == nil || !skip[i] {
+			total[e.Date] += e.DurationSeconds
+		}
+	}
+	for _, d := range slices.Sorted(maps.Keys(total)) {
+		if total[d] > maxDaySeconds {
+			return usageError(fmt.Sprintf("%s would have %.2f hours, more than %d; check for a double booking, or add --allow-long-day", d, float64(total[d])/3600, maxDaySeconds/3600))
+		}
+	}
+	return nil
 }
 
 func dateRange(entries []api.NewEntry) (string, string) {
@@ -405,8 +476,12 @@ func (a *app) raw(ctx context.Context, args []string) error {
 	method, path := strings.ToUpper(args[0]), args[1]
 	fs := flag.NewFlagSet("api", flag.ContinueOnError)
 	data := fs.String("data", "", "")
+	write := fs.Bool("write", false, "")
 	if err := fs.Parse(args[2:]); err != nil {
 		return usageError(err.Error())
+	}
+	if method != "GET" && method != "HEAD" && !*write {
+		return usageError("api " + method + " changes data in Chronos; add --write when the person has approved this")
 	}
 	var body any
 	if *data != "" {

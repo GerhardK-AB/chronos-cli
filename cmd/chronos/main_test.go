@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,7 +105,7 @@ func TestAddSkipsEntriesAlreadyInChronos(t *testing.T) {
 		{"projectId":"p","taskId":"t","date":"2026-12-01","hours":2,"notes":"New","workLocation":"AB Office"}
 	]`
 	var out bytes.Buffer
-	a := &app{env: "test", base: srv.URL, store: &memStore{s: &session.Session{}}, stdin: strings.NewReader(in), stdout: &out}
+	a := &app{env: "test", base: srv.URL, store: &memStore{s: &session.Session{}}, stdin: strings.NewReader(in), stdout: &out, now: fixedNow}
 	if err := a.add(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -121,5 +122,63 @@ func TestAddRejectsEmptyList(t *testing.T) {
 	var ue usageError
 	if err := a.add(context.Background(), nil); !errors.As(err, &ue) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func fixedNow() time.Time { return time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local) }
+
+func entryJSON(date string, hours float64) string {
+	return fmt.Sprintf(`{"projectId":"p","taskId":"t","date":%q,"hours":%g,"notes":"n","workLocation":"Client Office"}`, date, hours)
+}
+
+func wantUsage(t *testing.T, err error, part string) {
+	t.Helper()
+	var ue usageError
+	if !errors.As(err, &ue) || !strings.Contains(err.Error(), part) {
+		t.Fatalf("want a usage error with %q, got %v", part, err)
+	}
+}
+
+func TestSubmitNeedsConfirm(t *testing.T) {
+	a := &app{stdout: io.Discard}
+	wantUsage(t, a.dispatch(context.Background(), "submit", []string{"2026-12-02"}), "week of 2026-11-30")
+}
+
+func TestAPIWriteNeedsFlag(t *testing.T) {
+	a := &app{stdout: io.Discard}
+	for _, m := range []string{"post", "PUT", "PATCH", "DELETE"} {
+		wantUsage(t, a.dispatch(context.Background(), "api", []string{m, "/entries", "--data", "{}"}), "--write")
+	}
+}
+
+func TestAddRefusesFutureDates(t *testing.T) {
+	a := &app{stdin: strings.NewReader(entryJSON("2026-12-05", 1)), stdout: io.Discard, now: fixedNow}
+	wantUsage(t, a.add(context.Background(), []string{"--dry-run"}), "--allow-future")
+	a.stdin = strings.NewReader(entryJSON("2026-12-05", 1))
+	if err := a.add(context.Background(), []string{"--dry-run", "--allow-future"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAddDryRunRefusesLongDay(t *testing.T) {
+	in := "[" + entryJSON("2026-12-01", 9) + "," + entryJSON("2026-12-01", 8) + "]"
+	a := &app{stdin: strings.NewReader(in), stdout: io.Discard, now: fixedNow}
+	wantUsage(t, a.add(context.Background(), []string{"--dry-run"}), "2026-12-01 would have 17.00 hours")
+}
+
+func TestAddCountsBookedHoursAndSendsNothing(t *testing.T) {
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			posts++
+		}
+		w.Write([]byte(`{"items":[{"date":"2026-12-02","projectId":"x","taskId":"t","durationSeconds":28800,"notes":"done"}],"nextCursor":null}`))
+	}))
+	defer srv.Close()
+	in := "[" + entryJSON("2026-12-01", 8) + "," + entryJSON("2026-12-02", 8.5) + "]"
+	a := &app{env: "test", base: srv.URL, store: &memStore{s: &session.Session{}}, stdin: strings.NewReader(in), stdout: io.Discard, now: fixedNow}
+	wantUsage(t, a.add(context.Background(), nil), "2026-12-02 would have 16.50 hours")
+	if posts != 0 {
+		t.Fatalf("sent %d entries", posts)
 	}
 }

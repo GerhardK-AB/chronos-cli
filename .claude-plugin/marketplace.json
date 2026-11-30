@@ -1,0 +1,12 @@
+{
+  "name": "chronos-cli",
+  "description": "Timesheet tools for Agile Bridge employees",
+  "owner": { "name": "Gerhard Kloppers" },
+  "plugins": [
+    {
+      "name": "do-my-timesheet",
+      "source": "./plugins/do-my-timesheet",
+      "description": "Draft a week's timesheet from your work and log it to Harvest and Chronos after you approve it"
+    }
+  ]
+}

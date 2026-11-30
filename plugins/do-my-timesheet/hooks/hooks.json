@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/approve_writes.py\"", "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "mcp__.*(harvest|Harvest).*",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/approve_writes.py\"", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

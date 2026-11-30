@@ -1,0 +1,8 @@
+{
+  "name": "do-my-timesheet",
+  "description": "Drafts your week's timesheet from git, pull requests, your calendar and Claude sessions, and logs it to Harvest and Chronos after you approve it.",
+  "author": { "name": "Gerhard Kloppers" },
+  "homepage": "https://github.com/GerhardK-AB/chronos-cli/tree/main/plugins/do-my-timesheet",
+  "repository": "https://github.com/GerhardK-AB/chronos-cli",
+  "keywords": ["timesheet", "chronos", "harvest", "agile-bridge"]
+}
