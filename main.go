@@ -32,7 +32,9 @@ const usage = `chronos — command-line client for Chronos timesheets
 
 Usage: chronos [--env live|uat] <command> [flags]
 
-  login [--timeout 5m]          sign in with Microsoft in a browser window
+  login [--timeout 5m] [--silent]
+                                sign in with Microsoft in a browser window
+                                (--silent: no window, reuse the saved Microsoft session)
   logout                        forget the saved session
   status                        show the signed-in user (GET /auth/me)
   projects | tasks              list projects or tasks you can book to
@@ -169,10 +171,17 @@ func (a *app) profileDir() string {
 func (a *app) login(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	timeout := fs.Duration("timeout", 5*time.Minute, "")
+	silent := fs.Bool("silent", false, "")
 	if err := fs.Parse(args); err != nil {
 		return usageError(err.Error())
 	}
-	cookies, err := a.browserLogin(ctx, false, *timeout)
+	if *silent && *timeout == 5*time.Minute {
+		*timeout = 45 * time.Second
+	}
+	cookies, err := a.browserLogin(ctx, *silent, *timeout)
+	if *silent && err != nil {
+		return fmt.Errorf("%w (%v)", api.ErrAuth, err)
+	}
 	if err != nil {
 		return err
 	}
