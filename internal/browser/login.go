@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/url"
+	"os"
+	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -25,15 +29,32 @@ type Options struct {
 	Valid      func(context.Context, []session.Cookie) bool
 }
 
-func Login(ctx context.Context, o Options) ([]session.Cookie, error) {
-	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+func Flags(o Options) []chromedp.ExecAllocatorOption {
+	opts := []chromedp.ExecAllocatorOption{
+		chromedp.NoFirstRun,
+		chromedp.NoDefaultBrowserCheck,
 		chromedp.UserDataDir(o.ProfileDir),
-		chromedp.Flag("headless", o.Headless),
 		chromedp.WindowSize(520, 720),
-	)
+		chromedp.Flag("disable-sync", true),
+		chromedp.Flag("disable-extensions", true),
+		chromedp.Flag("disable-default-apps", true),
+	}
+	if o.Headless {
+		opts = append(opts, chromedp.Headless)
+	}
+	return opts
+}
+
+func Login(ctx context.Context, o Options) ([]session.Cookie, error) {
+	unlock, err := LockProfile(ctx, o.ProfileDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	actx, acancel := chromedp.NewExecAllocator(ctx, opts...)
+	actx, acancel := chromedp.NewExecAllocator(ctx, Flags(o)...)
 	defer acancel()
 	bctx, bcancel := chromedp.NewContext(actx)
 	defer bcancel()
@@ -68,6 +89,50 @@ func Login(ctx context.Context, o Options) ([]session.Cookie, error) {
 			return cookies, nil
 		}
 	}
+}
+
+func LockProfile(ctx context.Context, dir string) (func(), error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(dir+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			f.Close()
+			return nil, fmt.Errorf("lock browser profile: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, errors.New("another chronos sign-in is still running")
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func RemoveProfile(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(dir + ".lock"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func ProfileRoot() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "chronos-cli")
 }
 
 func convert(raw []*network.Cookie) []session.Cookie {

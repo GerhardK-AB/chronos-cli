@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -64,7 +65,11 @@ func (Keychain) Save(env string, s Session) error {
 	if err != nil {
 		return err
 	}
-	return keyring.Set(service, env, string(raw))
+	err = keyring.Set(service, env, string(raw))
+	if errors.Is(err, keyring.ErrSetDataTooBig) {
+		return fmt.Errorf("the Chronos session (%d bytes) is too large for the keychain helper; please open an issue", len(raw))
+	}
+	return err
 }
 
 func (Keychain) Delete(env string) error {

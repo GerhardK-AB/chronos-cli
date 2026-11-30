@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -21,7 +22,17 @@ import (
 	"github.com/GerhardK-AB/chronos-cli/internal/session"
 )
 
-var version = "dev"
+var version = ""
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 var envs = map[string]string{
 	"live": "https://chronos.agilebridge.co.za",
@@ -35,12 +46,16 @@ Usage: chronos [--env live|uat] <command> [flags]
   login [--timeout 5m] [--silent]
                                 sign in with Microsoft in a browser window
                                 (--silent: no window, reuse the saved Microsoft session)
-  logout                        forget the saved session
+  logout                        end the session on the server and delete the saved
+                                cookie and the browser profile (Microsoft sign-in)
   status                        show the signed-in user (GET /auth/me)
   projects | tasks              list projects or tasks you can book to
   entries [--from D --to D | --week D]
                                 list entries (default: this week)
-  add [--dry-run]               create entries from JSON on stdin (object or array):
+  add [--dry-run] [--allow-duplicates]
+                                create entries from JSON on stdin (object or array);
+                                skips an entry that already exists with the same date,
+                                project, task, duration and notes:
                                 {"projectId","taskId","date","hours"|"durationSeconds","notes","workLocation"}
                                 workLocation: "AB Office" | "Client Office" | "Home Office"
   update <id>                   PATCH an entry with JSON on stdin
@@ -72,7 +87,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 2
 	}
 	if *showVersion {
-		fmt.Fprintln(stdout, version)
+		fmt.Fprintln(stdout, buildVersion())
 		return 0
 	}
 	base, ok := envs[*env]
@@ -119,7 +134,7 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 	case "login":
 		return a.login(ctx, args)
 	case "logout":
-		return a.store.Delete(a.env)
+		return a.logout(ctx)
 	case "status":
 		return a.get(ctx, "/auth/me")
 	case "projects":
@@ -162,11 +177,39 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 }
 
 func (a *app) profileDir() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		dir = os.TempDir()
+	return filepath.Join(browser.ProfileRoot(), "browser-"+a.env)
+}
+
+func (a *app) legacyProfileDir() string {
+	return filepath.Join(browser.ProfileRoot(), "profile-"+a.env)
+}
+
+func (a *app) logout(ctx context.Context) error {
+	result := map[string]any{"serverSession": "not signed in"}
+	if s, err := a.store.Load(a.env); err == nil {
+		c := &api.Client{Base: a.base, Cookies: s.HTTPCookies()}
+		if _, err := c.Do(ctx, "POST", "/auth/logout", nil); err != nil {
+			result["serverSession"] = "not ended: " + err.Error()
+		} else {
+			result["serverSession"] = "ended"
+		}
 	}
-	return filepath.Join(dir, "chronos-cli", "profile-"+a.env)
+	if err := a.store.Delete(a.env); err != nil {
+		return fmt.Errorf("delete keychain item: %w", err)
+	}
+	result["keychain"] = "deleted"
+	unlock, err := browser.LockProfile(ctx, a.profileDir())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	for _, dir := range []string{a.profileDir(), a.legacyProfileDir()} {
+		if err := browser.RemoveProfile(dir); err != nil {
+			return fmt.Errorf("delete browser profile: %w", err)
+		}
+	}
+	result["browserProfile"] = "deleted"
+	return a.printValue(result)
 }
 
 func (a *app) login(ctx context.Context, args []string) error {
@@ -191,8 +234,8 @@ func (a *app) login(ctx context.Context, args []string) error {
 }
 
 func (a *app) browserLogin(ctx context.Context, headless bool, timeout time.Duration) ([]*http.Cookie, error) {
-	if err := os.MkdirAll(a.profileDir(), 0o700); err != nil {
-		return nil, err
+	if err := browser.RemoveProfile(a.legacyProfileDir()); err != nil {
+		return nil, fmt.Errorf("delete old browser profile: %w", err)
 	}
 	cookies, err := browser.Login(ctx, browser.Options{
 		Base: a.base, ProfileDir: a.profileDir(), Headless: headless, Timeout: timeout,
@@ -247,22 +290,27 @@ func (a *app) entries(ctx context.Context, args []string) error {
 }
 
 type addResult struct {
-	Index int             `json:"index"`
-	OK    bool            `json:"ok"`
-	Entry json.RawMessage `json:"entry,omitempty"`
-	Sent  *api.NewEntry   `json:"sent,omitempty"`
-	Error string          `json:"error,omitempty"`
+	Index   int             `json:"index"`
+	OK      bool            `json:"ok"`
+	Skipped string          `json:"skipped,omitempty"`
+	Entry   json.RawMessage `json:"entry,omitempty"`
+	Sent    *api.NewEntry   `json:"sent,omitempty"`
+	Error   string          `json:"error,omitempty"`
 }
 
 func (a *app) add(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	dry := fs.Bool("dry-run", false, "")
+	allowDup := fs.Bool("allow-duplicates", false, "")
 	if err := fs.Parse(args); err != nil {
 		return usageError(err.Error())
 	}
 	inputs, err := readInputs(a.stdin)
 	if err != nil {
 		return err
+	}
+	if len(inputs) == 0 {
+		return usageError("add got an empty list")
 	}
 	entries := make([]api.NewEntry, len(inputs))
 	for i, in := range inputs {
@@ -278,8 +326,22 @@ func (a *app) add(ctx context.Context, args []string) error {
 		return a.printValue(results)
 	}
 	c := a.client()
+	existing := map[string]int{}
+	if !*allowDup {
+		from, to := dateRange(entries)
+		items, err := c.Entries(ctx, from, to)
+		if err != nil {
+			return fmt.Errorf("read existing entries: %w", err)
+		}
+		existing = entryKeys(items)
+	}
 	var failed error
 	for i := range entries {
+		if k := entryKey(entries[i]); existing[k] > 0 {
+			existing[k]--
+			results = append(results, addResult{Index: i, OK: true, Skipped: "already in Chronos", Sent: &entries[i]})
+			continue
+		}
 		data, err := c.Do(ctx, "POST", "/entries", entries[i])
 		if err != nil {
 			results = append(results, addResult{Index: i, Sent: &entries[i], Error: err.Error()})
@@ -292,6 +354,33 @@ func (a *app) add(ctx context.Context, args []string) error {
 		return err
 	}
 	return failed
+}
+
+func entryKey(e api.NewEntry) string {
+	return strings.Join([]string{e.Date, e.ProjectID, e.TaskID, fmt.Sprint(e.DurationSeconds), strings.TrimSpace(e.Notes)}, "\x00")
+}
+
+func entryKeys(items []json.RawMessage) map[string]int {
+	keys := map[string]int{}
+	for _, raw := range items {
+		var e struct {
+			api.NewEntry
+			DeletedAt *string `json:"deletedAt"`
+		}
+		if json.Unmarshal(raw, &e) != nil || e.DeletedAt != nil {
+			continue
+		}
+		keys[entryKey(e.NewEntry)]++
+	}
+	return keys
+}
+
+func dateRange(entries []api.NewEntry) (string, string) {
+	from, to := entries[0].Date, entries[0].Date
+	for _, e := range entries[1:] {
+		from, to = min(from, e.Date), max(to, e.Date)
+	}
+	return from, to
 }
 
 func (a *app) update(ctx context.Context, args []string) error {
