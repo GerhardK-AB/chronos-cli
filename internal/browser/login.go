@@ -12,7 +12,7 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 
-	"chronos-cli/internal/session"
+	"github.com/GerhardK-AB/chronos-cli/internal/session"
 )
 
 var ErrTimeout = errors.New("sign-in did not finish in time")

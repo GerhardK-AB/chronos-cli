@@ -1,4 +1,4 @@
-module chronos-cli
+module github.com/GerhardK-AB/chronos-cli
 
 go 1.27.4
 

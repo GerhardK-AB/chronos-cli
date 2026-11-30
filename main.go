@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"chronos-cli/internal/api"
-	"chronos-cli/internal/browser"
-	"chronos-cli/internal/session"
+	"github.com/GerhardK-AB/chronos-cli/internal/api"
+	"github.com/GerhardK-AB/chronos-cli/internal/browser"
+	"github.com/GerhardK-AB/chronos-cli/internal/session"
 )
 
 var version = "dev"
