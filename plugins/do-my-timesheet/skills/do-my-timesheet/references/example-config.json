@@ -1,0 +1,89 @@
+{
+ "version": 1,
+ "person": {
+  "name": "Jane Doe",
+  "emails": ["jane.doe@agilebridge.co.za"]
+ },
+ "harvest": {
+  "tasks": {"Development": 1000001, "Meetings": 1000002, "DevOps": 1000003},
+  "leave": {
+   "project_id": 2000001,
+   "tasks": {"normal_leave": 1000101, "sick_leave": 1000102, "public_holiday": 1000103}
+  },
+  "projects": {
+   "3000001": "Contoso Portal",
+   "3000002": "Contoso API"
+  }
+ },
+ "chronos": {
+  "cli": "chronos",
+  "env": "live",
+  "usual_location": "Client Office",
+  "ask_separately": ["Friday"],
+  "projects": {
+   "3000001": {
+    "name": "Contoso Portal",
+    "code": "CON001",
+    "project_id": "00000000-0000-0000-0000-000000000001",
+    "tasks": {
+     "Development": "00000000-0000-0000-0000-000000000011",
+     "Meetings": "00000000-0000-0000-0000-000000000012",
+     "DevOps": "00000000-0000-0000-0000-000000000013"
+    }
+   },
+   "3000002": {
+    "name": "Contoso API",
+    "code": "CON002",
+    "project_id": "00000000-0000-0000-0000-000000000002",
+    "tasks": {
+     "Development": "00000000-0000-0000-0000-000000000021",
+     "Meetings": "00000000-0000-0000-0000-000000000022"
+    }
+   }
+  },
+  "leave_tasks": {
+   "normal_leave": {"project_id": "00000000-0000-0000-0000-0000000000a0", "task_id": "00000000-0000-0000-0000-0000000000a1"},
+   "sick_leave": {"project_id": "00000000-0000-0000-0000-0000000000a0", "task_id": "00000000-0000-0000-0000-0000000000a2"},
+   "public_holiday": {"project_id": "00000000-0000-0000-0000-0000000000a0", "task_id": "00000000-0000-0000-0000-0000000000a3"}
+  }
+ },
+ "git": {
+  "scan_roots": ["~/Development"],
+  "scan_depth": 2,
+  "author_emails": ["jane.doe@agilebridge.co.za"],
+  "work_path_markers": []
+ },
+ "ado": {
+  "org": "contoso",
+  "work_item_project": "Contoso Development"
+ },
+ "meetings": {
+  "skip_show_as": ["free", "workingElsewhere", "unknown"],
+  "round_to": 0.25,
+  "min_hours": 0.25,
+  "subject_project_map": [
+   {"match": "stand-up", "project_id": 3000001},
+   {"match": "api", "project_id": 3000002}
+  ]
+ },
+ "releases": {
+  "prod_branches": ["main", "master"],
+  "after_hours": {"starts_before": "07:30", "ends_after": "17:00"},
+  "min_hours": 0.5,
+  "ignore_title_patterns": ["README", "docs only"]
+ },
+ "repo_project_map": {
+  "contoso-portal": 3000001,
+  "contoso-api": 3000002
+ },
+ "week": {
+  "target_hours": 40.0,
+  "tolerance_hours": 0.5,
+  "min_day_hours": 7.5,
+  "max_day_hours": 8.5,
+  "increment_hours": 0.25,
+  "min_entry_hours": 1.0,
+  "max_entries_per_day": 3,
+  "workdays": ["Mon", "Tue", "Wed", "Thu", "Fri"]
+ }
+}

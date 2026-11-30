@@ -2,6 +2,14 @@
 
 A small command-line client for [Chronos](https://chronos.agilebridge.co.za), the Agile Bridge timesheet system. It lets you, or an AI agent that you run, read and write your own timesheet entries until Chronos has an official API or MCP server.
 
+To have Claude Code fill in your timesheet in Harvest and Chronos, install the **do-my-timesheet** plugin from this repo:
+
+```
+/plugin install do-my-timesheet --marketplace GerhardK-AB/chronos-cli
+```
+
+See [plugins/do-my-timesheet](plugins/do-my-timesheet/README.md) for what it needs and how it protects you.
+
 > **Not an official Agile Bridge tool.** It uses the same private API as the Chronos web app, as the signed-in user, with that user's permissions. A Chronos release can change that API and break this tool without notice.
 
 ## Requirements
@@ -44,9 +52,9 @@ chronos add < week.json             # create entries
 chronos update <entry-id> < patch.json
 chronos rm <entry-id>
 chronos week 2026-11-30             # the week and its status
-chronos submit 2026-11-30           # submit the week for approval
+chronos submit --confirm 2026-11-30 # submit the week for approval
 chronos ghosts --week 2026-11-30    # calendar meeting suggestions
-chronos api GET /settings           # any other route below /api/v1
+chronos api GET /settings           # any other route below /api/v1 (writes need --write)
 chronos --env uat status            # the UAT site (or CHRONOS_ENV=uat)
 chronos logout                      # end the session and delete everything stored
 ```
@@ -61,6 +69,7 @@ chronos logout                      # end the session and delete everything stor
 - `notes` and `workLocation` are required. `workLocation` is `AB Office`, `Client Office` or `Home Office`.
 - Give `hours` or `durationSeconds`, not both.
 - `add` skips an entry when an entry with the same date, project, task, duration and notes is already in Chronos, so running the same file again does not double-book. `--allow-duplicates` turns this check off.
+- `add` refuses entries dated after today (`--allow-future` to book ahead, for example leave) and days that would have more than 16 hours with the entries already in Chronos (`--allow-long-day`).
 - `add` stops at the first failed entry and prints which entries it sent. Fix that entry and send only the rest.
 
 Output is JSON on stdout, errors are JSON on stderr. Exit codes: `0` ok, `1` error, `2` usage, `3` sign-in needed.
@@ -69,9 +78,10 @@ Output is JSON on stdout, errors are JSON on stderr. Exit codes: `0` ok, `1` err
 
 The tool is made for agents: JSON output, clear exit codes, and a dry run. Before you give it to an agent, know this:
 
-- The agent acts as you, with all your Chronos permissions. `chronos api` can call any route that the web app can.
+- The agent acts as you, with all your Chronos permissions. `chronos api` can call any route that the web app can, but needs `--write` for anything other than `GET`.
 - Have the agent show you the entries and run `add --dry-run` before it writes, and approve the write yourself.
-- Do not let an agent run `submit` without your approval. A submitted week needs an approver to send it back.
+- `submit` needs `--confirm`. Do not let an agent submit without your approval: a submitted week needs an approver to send it back.
+- With Claude Code, use the [do-my-timesheet](plugins/do-my-timesheet/README.md) plugin. Its hook makes Claude Code ask you before every write to Chronos or Harvest, also in auto mode.
 
 ## Security
 
@@ -112,4 +122,6 @@ go test -race ./...
 go build -o chronos ./cmd/chronos
 ```
 
-`main` is protected: changes go through a pull request, and CI (tests on macOS and Linux, `govulncheck`, and builds for darwin and linux on arm64 and amd64) must pass.
+Plugin tests: `python3 -m unittest discover -s plugins/do-my-timesheet/tests`.
+
+`main` is protected: changes go through a pull request, and CI (tests on macOS and Linux, `govulncheck`, builds for darwin and linux on arm64 and amd64, and the plugin tests) must pass.
