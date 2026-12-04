@@ -57,7 +57,9 @@ where you usually work and which folders hold your repos, and saves the result t
 | Check | Where |
 |---|---|
 | Nothing is logged before you approve the draft | the skill |
-| Every write asks you first, also in auto mode: `chronos add` (not `--dry-run`), `update`, `rm`, `submit`, `api` writes, and Harvest `log_time`, `update_time_entry`, `delete_time_entry` and timers | the plugin's `PreToolUse` hook |
+| After you approve the draft, one prompt shows the whole week with per-day totals. Harvest `log_time` and `chronos add` calls that match it go through for 3 hours; each approved entry is used once | the plugin's `PreToolUse` hook and `approvals.py` |
+| Every other write asks you first, also in auto mode: changed entries, `chronos add` with `--allow-*` or inside a longer command, `update`, `rm`, `submit`, `api` writes, and Harvest `update_time_entry`, `delete_time_entry` and timers | the hook |
+| A change to the approval record (`approved-writes.json`) asks you first | the hook |
 | In `bypassPermissions` or `dontAsk` mode, where no prompt can appear, those writes are refused | the hook |
 | `chronos add` skips entries that are already in Chronos | the CLI |
 | `chronos add` refuses dates after today and days over 16 hours, unless you allow them | the CLI |
@@ -73,8 +75,8 @@ you run yourself: see the security section of the main README.
   and Chronos entries, your calendar (through the connector), and Azure DevOps (when set up).
 - Sends: only the approved entries, to Harvest and Chronos. Nothing else leaves your machine.
 - Stores: `~/.config/do-my-timesheet/config.json` (your project mapping and habits),
-  `workitem-projects.json` (work item → project answers) and, if you want, `notes-style.md`
-  (your own example notes).
+  `workitem-projects.json` (work item → project answers), `approved-writes.json` (the week you
+  last approved, valid for 3 hours) and, if you want, `notes-style.md` (your own example notes).
 
 ## Update and remove
 

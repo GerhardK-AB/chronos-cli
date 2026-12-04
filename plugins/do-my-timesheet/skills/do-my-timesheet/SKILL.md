@@ -18,9 +18,11 @@ Claude Code session prompts (what was worked on but left no artefact).
 
 ## Rules that protect the person
 
-- **Log nothing before the person approves the draft.** Every write to Harvest or Chronos
-  also triggers a permission prompt from this plugin's hook. That prompt is the second
-  check, not the first: show the draft and get a yes before you send anything.
+- **Log nothing before the person approves the draft.** After the yes, record the approved
+  week with `approvals.py record` (step 10). The plugin's hook shows the whole week in one
+  permission prompt. That prompt is the second check, not the first. Writes that match the
+  recorded week then go through; any other write to Harvest or Chronos asks again.
+- Never write to `approved-writes.json` yourself. Only `approvals.py record` writes it.
 - **Never submit a week** unless the person asks for it after they saw the logged totals.
 - Call the Chronos CLI by its path from the config (`chronos.cli`), never through a shell
   variable or a wrapper script, so the hook can see each write.
@@ -244,21 +246,23 @@ already logged in Chronos, and leave or holiday days).
 **Never choose a location yourself**, not from calendar `workingElsewhere` blocks, late
 sessions or anything else. The person's answers are the only source.
 
-Ask with **one** `AskUserQuestion` call of up to three questions:
+Ask with **one** `AskUserQuestion` call, all single select:
 
-1. Single select, header `Most days`: "Where did you work on most days?" with the three
-   locations; put `chronos.usual_location` first, marked `(Recommended)`. Skip this question
-   when only one day is in the set; ask about that day by name instead.
-2. MultiSelect, header `Elsewhere`: "Tick any day you were somewhere else." with one option
-   per day that is not in `chronos.ask_separately` (at most four). Tick nothing = all at the
-   main location.
-3. For each day in `chronos.ask_separately` (for example `Friday`) that is in the set:
-   single select, header with the day name, "Where were you on Fri 4 Dec?", the main
-   location first.
+1. Header `Location`: "Where did you work on Mon 30 Nov to Thu 3 Dec?" (the days in the set
+   that are not in `chronos.ask_separately`). Options: `<usual> every day (Recommended)` for
+   `chronos.usual_location`, the other two locations as `<location> every day`, and
+   `Different places on different days`. When only one day is in the set, ask about that day
+   by name with the three locations instead.
+2. For each day in `chronos.ask_separately` (for example `Friday`) that is in the set:
+   header with the day name, "Where were you on Fri 4 Dec?", the three locations, usual first.
 
-For each ticked day, ask a follow-up in a second `AskUserQuestion` call: "Where were you on
-Tue 1 Dec?" with the two other locations. A free-text answer that names a place maps to the
-closest of the three; ask again when it is unclear.
+Only on `Different places on different days`, ask a second `AskUserQuestion` call with one
+single-select question per day ("Where were you on Tue 1 Dec?"), up to four per call. **Every
+location question lists all three locations**, the usual one first, so the person can always
+pick any of them. Never offer only the locations that differ from an earlier answer.
+
+A free-text answer that names a place maps to the closest location. When answers contradict
+each other or a place is unclear, ask again with all three locations.
 
 Leave and holiday entries still need a location for Chronos to accept them: give them the
 main location without asking, and leave it out of the draft.
@@ -293,6 +297,21 @@ Wed"), print the corrected table, and ask again.
 
 ## 10. Log the entries and verify
 
+### Record the approved week
+
+Build both lists first: the Harvest `log_time` arguments, and the Chronos entries described
+under **Chronos** below. Write them to one JSON file in the scratchpad and record it:
+
+```bash
+python3 <skill dir>/scripts/approvals.py record < approved.json
+```
+
+The file is `{"harvest": [{"spent_at","project_id","task_id","hours","notes"}], "chronos":
+[<the Chronos entries>]}`; leave out a system that gets no new entries. The hook asks the
+person once and shows the per-day totals. The record is valid for 3 hours. Then send each
+write with exactly the recorded values: a changed value asks again. Run the command as shown,
+with nothing before or after it.
+
 ### Harvest
 
 For each approved entry:
@@ -323,7 +342,7 @@ step 3) to a JSON file in the scratchpad:
 
 ```bash
 <chronos.cli> add --dry-run < week.json     # checks the file, sends nothing
-<chronos.cli> add < week.json               # the hook asks the person first
+<chronos.cli> add < week.json               # passes when week.json matches the record
 <chronos.cli> entries --from <week start> --to <week end>
 ```
 
